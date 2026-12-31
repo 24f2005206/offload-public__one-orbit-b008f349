@@ -1,0 +1,81 @@
+name: offload
+run-name: "${{ inputs.id }}"
+on:
+  workflow_dispatch:
+    inputs:
+      id: { required: true, type: string }
+      group: { required: true, type: string }
+      timeout: { required: true, type: number }
+permissions:
+  contents: read
+concurrency:
+  group: ${{ inputs.group }}
+  cancel-in-progress: true
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ fromJSON(inputs.timeout) }}
+    steps:
+      - name: Get code
+        uses: actions/checkout@v7
+        with:
+          ref: offload/${{ inputs.id }}
+          persist-credentials: false
+      - name: Read job
+        id: job
+        run: |
+          jq -r '"node=\(.node)", "key=\(.cache_key)", "prefix=\(.cache_prefix)"' job.json >> "$GITHUB_OUTPUT"
+          { echo 'paths<<EOF_PATHS'; jq -r '.cache_paths[]' job.json; echo 'EOF_PATHS'; } >> "$GITHUB_OUTPUT"
+          { echo 'get<<EOF_GET'; jq -r '.get[] | "src/" + .' job.json; echo 'EOF_GET'; } >> "$GITHUB_OUTPUT"
+          jq -r '.setup' job.json > "$RUNNER_TEMP/setup.sh"
+          jq -r '.command' job.json > "$RUNNER_TEMP/command.sh"
+          cd src && git init -q -b main && git add -Af && git -c user.name=offload -c user.email=offload@localhost commit -qm snapshot
+      - name: Set up Node
+        if: steps.job.outputs.node != ''
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ steps.job.outputs.node }}
+          package-manager-cache: false
+      - name: Restore cache
+        id: cache
+        if: steps.job.outputs.paths != ''
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.job.outputs.paths }}
+          key: ${{ steps.job.outputs.key }}
+          restore-keys: ${{ steps.job.outputs.prefix }}
+      - name: Install dependencies
+        working-directory: src
+        run: bash -eo pipefail "$RUNNER_TEMP/setup.sh"
+      - name: Save cache
+        if: ${{ steps.job.outputs.paths != '' && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.job.outputs.paths }}
+          key: ${{ steps.job.outputs.key }}
+      - name: Run command
+        id: command
+        run: |
+          export OFFLOAD_SHARD="$(jq -r .shard job.json)" OFFLOAD_SHARDS="$(jq -r .shards job.json)"
+          cd "src/$(jq -r .cwd job.json)"
+          echo "@@OFFLOAD-BEGIN@@"
+          rc=0
+          bash -o pipefail "$RUNNER_TEMP/command.sh" 2>&1 || rc=$?
+          echo
+          echo "@@OFFLOAD-END@@ rc=$rc"
+          exit "$rc"
+      - name: Check requested files
+        run: |
+          cd src
+          jq -r '.get[]' ../job.json | while IFS= read -r f; do
+            [ -e "$f" ] || compgen -G "$f" >/dev/null || { echo "requested file was not produced: $f"; exit 1; }
+          done
+      - name: Keep requested files
+        if: ${{ !cancelled() && steps.job.outputs.get != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: files
+          path: ${{ steps.job.outputs.get }}
+          retention-days: 1
+          if-no-files-found: warn
+          include-hidden-files: true
